@@ -4,6 +4,7 @@ WORKDIR /app
 
 # Copy app files
 COPY server.py .
+COPY merge.py .
 COPY index.html .
 COPY style.css .
 COPY app.js .
