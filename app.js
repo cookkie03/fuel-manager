@@ -724,10 +724,10 @@ function renderGrafici(c) {
 // FORMS
 // ============================================================
 // Reads a decimal field; on invalid input warns, focuses it and returns null.
-function readDecimal(input, label, { decimals = 2, optional = false } = {}) {
+function readDecimal(input, label, { decimals = 2, optional = false, max = Infinity } = {}) {
   if (optional && !input.value.trim()) return 0;
   const n = parseDecimal(input.value, decimals);
-  if (n > 0 || (optional && n === 0)) return n;
+  if ((n > 0 && n <= max) || (optional && n === 0)) return n;
   toast(`${label}: numero non valido`);
   input.closest('details')?.setAttribute('open', '');
   input.focus();
@@ -761,7 +761,7 @@ document.getElementById('form-rifornimento').addEventListener('submit', async e 
   const f = e.target;
   const importo = readDecimal(f.importo, 'Importo');
   if (importo === null) return;
-  const costo = readDecimal(f.costo, 'Costo al litro', { decimals: 3 });
+  const costo = readDecimal(f.costo, 'Costo al litro', { decimals: 3, max: 10 });  // same limit as the API
   if (costo === null) return;
   state.rifornimenti.push({ id: Date.now(), data: f.data.value, importo, costo });
   await save();
@@ -860,7 +860,7 @@ document.querySelectorAll('.tab').forEach(btn => {
 // ---------- Live preview ----------
 function lastConsumo() {
   const t = state.tragitti[state.tragitti.length - 1];
-  return t ? t.consumo : CONSUMO_DEFAULT;
+  return t ? Math.round(t.consumo * 100) / 100 : CONSUMO_DEFAULT;
 }
 function updatePreviewT() {
   const f = document.getElementById('form-tragitto');

@@ -57,6 +57,19 @@ class ServerDecimalTest(unittest.TestCase):
             self.assertEqual(status, 400, repr(value))
         self.assertFalse(os.path.exists(server.DATA_FILE))
 
+    def test_rounding_never_changes_a_value_silently(self):
+        for body in ({"km": "0,004"}, {"km": 0.004}, {"km": "6,755"}, {"km": "12", "consumo": "6,789"}):
+            self.assertEqual(self.post("/api/tragitti", body)[0], 400, body)
+        for body in ({"importo": "1234,567", "costo": "1,7"}, {"importo": 0.004, "costo": 1.7},
+                     {"importo": "5", "costo": "0,0004"}, {"importo": 5, "costo": 0.0004}):
+            self.assertEqual(self.post("/api/rifornimenti", body)[0], 400, body)
+        self.assertFalse(os.path.exists(server.DATA_FILE))
+        self.assertEqual(self.post("/api/tragitti", {"km": "6,75"})[1]["item"]["km"], 6.75)
+
+    def test_static_files_are_revalidated(self):
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.httpd.server_port}/app.js") as response:
+            self.assertEqual(response.headers["Cache-Control"], "no-cache")
+
     def test_full_state_converts_strings(self):
         status, reply = self.post("/api/data", {
             "tragitti": [{"id": 1, "km": "6,7", "consumo": "6.7", "costiAgg": ""}],

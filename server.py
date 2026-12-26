@@ -97,22 +97,19 @@ def normalize(s):
 # ── Validation ───────────────────────────────────────────────
 
 _DECIMAL = re.compile(r"[+-]?([0-9]+([.,][0-9]*)?|[.,][0-9]+)")
-_LOOKS_LIKE_THOUSANDS = re.compile(r"[+-]?[1-9][0-9]{0,2}[.,][0-9]{3}")
 
 
-def parse_number(value, three_decimals=False):
+def parse_number(value, decimals=2):
     """Read a JSON number or a decimal string with comma or dot.
 
-    Raises ValueError for anything else. A string such as "1.000" could mean
-    one thousand, so it is rejected unless the field uses three decimals.
+    Raises ValueError for anything else. A string with more decimals than the
+    field allows is rejected, so "1.000" is never read as 1 by mistake.
     """
     if isinstance(value, bool):
         raise ValueError("not a number")
     if isinstance(value, str):
         text = value.strip()
-        if not _DECIMAL.fullmatch(text) or (
-            not three_decimals and _LOOKS_LIKE_THOUSANDS.fullmatch(text)
-        ):
+        if not _DECIMAL.fullmatch(text) or len(re.split("[.,]", text + ".")[1]) > decimals:
             raise ValueError("not a number")
         value = text.replace(",", ".")
     number = float(value)
@@ -127,7 +124,7 @@ STATE_NUMBERS = {
     "rifornimenti": ("importo", "costo"),
     "benzina": ("spesa", "costoCarburante"),
 }
-THREE_DECIMALS = {"costo", "costoCarburante"}
+THREE_DECIMALS = {"costo", "costoCarburante"}  # the others allow two
 
 
 def convert_state_numbers(body):
@@ -151,7 +148,7 @@ def convert_state_numbers(body):
         value = holder.get(field)
         if isinstance(value, str) and value.strip():
             try:
-                holder[field] = parse_number(value, field in THREE_DECIMALS)
+                holder[field] = parse_number(value, 3 if field in THREE_DECIMALS else 2)
             except ValueError:
                 return f"{key}: invalid number"
     return None
@@ -166,7 +163,7 @@ def validate_tragitto(body):
     if km is None:
         return None, "Missing required field: km"
     try:
-        km = parse_number(km)
+        km = round(parse_number(km), 2)
     except (ValueError, TypeError, OverflowError):
         return None, "km must be a number"
     if km <= 0:
@@ -176,7 +173,7 @@ def validate_tragitto(body):
 
     consumo = body.get("consumo", 6.7)
     try:
-        consumo = parse_number(consumo)
+        consumo = round(parse_number(consumo), 2)
     except (ValueError, TypeError, OverflowError):
         return None, "consumo must be a number"
     if consumo <= 0 or consumo > 50:
@@ -195,7 +192,7 @@ def validate_tragitto(body):
 
     costi_agg = body.get("costiAgg", 0)
     try:
-        costi_agg = parse_number(costi_agg)
+        costi_agg = round(parse_number(costi_agg), 2)
     except (ValueError, TypeError, OverflowError):
         return None, "costiAgg must be a number"
     if costi_agg < 0 or costi_agg > 10000:
@@ -203,10 +200,10 @@ def validate_tragitto(body):
 
     return {
         "data": data,
-        "km": round(km, 1),
-        "consumo": round(consumo, 2),
+        "km": km,
+        "consumo": consumo,
         "partecipanti": partecipanti,
-        "costiAgg": round(costi_agg, 2),
+        "costiAgg": costi_agg,
     }, None
 
 
@@ -219,7 +216,7 @@ def validate_rifornimento(body):
     if importo is None:
         return None, "Missing required field: importo"
     try:
-        importo = parse_number(importo)
+        importo = round(parse_number(importo), 2)
     except (ValueError, TypeError, OverflowError):
         return None, "importo must be a number"
     if importo <= 0 or importo > 10000:
@@ -229,7 +226,7 @@ def validate_rifornimento(body):
     if costo is None:
         return None, "Missing required field: costo"
     try:
-        costo = parse_number(costo, three_decimals=True)
+        costo = round(parse_number(costo, decimals=3), 3)
     except (ValueError, TypeError, OverflowError):
         return None, "costo must be a number"
     if costo <= 0 or costo > 10:
@@ -241,8 +238,8 @@ def validate_rifornimento(body):
 
     return {
         "data": data,
-        "importo": round(importo, 2),
-        "costo": round(costo, 3),
+        "importo": importo,
+        "costo": costo,
     }, None
 
 
@@ -264,6 +261,11 @@ class Handler(SimpleHTTPRequestHandler):
                 if part.startswith("api_key=") and part[8:] == API_KEY:
                     return True
         return False
+
+    def end_headers(self):
+        # Make browsers revalidate, so an update never mixes old and new files.
+        self.send_header("Cache-Control", "no-cache")
+        super().end_headers()
 
     def _json_response(self, obj, code=200):
         payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
