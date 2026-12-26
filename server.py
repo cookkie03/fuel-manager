@@ -4,20 +4,33 @@
 Endpoints:
   GET  /api/data          → full state (persone, tragitti, rifornimenti, restituzioni, spese)
   POST /api/data          → full state save (backward compat)
+  POST /api/sync          → merge the web app's state with the server's
   GET  /api/persone       → list of persone
   POST /api/tragitti      → add a tragitto
   POST /api/rifornimenti  → add a rifornimento
 
 Authentication: X-API-Key header (or ?api_key= query param for convenience).
+/api/sync also accepts the app's own pages (same origin), so no key is shipped
+in the public code. Anyone who can reach the server can therefore write: keep it
+on a private network.
+
+Every write first copies dati.json into DATA_DIR/backups/ and adds a random id
+to its "revisioni" list. The app's last synced state is trusted only if its id is
+in that list: with a missing, older or replaced dati.json nothing is deleted.
 """
 
 import json
 import math
 import os
 import re
+import shutil
 import threading
+import uuid
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
-from datetime import date
+from datetime import date, datetime
+from urllib.parse import urlsplit
+
+from merge import merge_states
 
 PORT = 8599
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -35,7 +48,9 @@ DEFAULT_DATA = {
     "spese": []
 }
 
-data_lock = threading.Lock()
+data_lock = threading.RLock()
+MAX_BACKUPS = 200
+MAX_REVISIONS = 1000
 
 
 # ── Data helpers ──────────────────────────────────────────────
@@ -47,10 +62,85 @@ def load_data():
     return normalize(DEFAULT_DATA)  # fresh lists, "rifornimenti" included
 
 
-def save_data(data):
+def backup_dir():
+    path = os.path.join(os.path.dirname(DATA_FILE), "backups")
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def timestamp():
+    return datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+
+
+def write_json(path, data):
+    """Write a whole file or nothing."""
+    with open(path + ".tmp", "w") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(path + ".tmp", path)
+
+
+def backup_data():
+    if not os.path.exists(DATA_FILE):
+        return
+    directory = backup_dir()
+    original = os.path.join(directory, "original-dati.json")  # never pruned
+    if not os.path.exists(original):
+        shutil.copyfile(DATA_FILE, original)
+    shutil.copyfile(DATA_FILE, os.path.join(directory, f"dati-{timestamp()}.json"))
+    old = sorted(n for n in os.listdir(directory) if n.startswith("dati-"))
+    for name in old[:-MAX_BACKUPS]:
+        os.remove(os.path.join(directory, name))
+
+
+def revisions():
+    """Ids of the writes that led to the current dati.json, oldest first."""
+    try:
+        with open(DATA_FILE, "r") as f:
+            history = json.load(f).get("revisioni")
+    except (OSError, ValueError, AttributeError):
+        return []
+    return history if isinstance(history, list) else []
+
+
+def save_data(data, replaced=False):
+    """Store the state. replaced=True starts a new history, so the app cannot
+    take what is missing from the new data as deleted."""
     with data_lock:
-        with open(DATA_FILE, "w") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        history = [] if replaced else revisions()
+        backup_data()
+        history = [*history, uuid.uuid4().hex][-MAX_REVISIONS:]
+        write_json(DATA_FILE, {**data, "revisioni": history})
+
+
+def keep_client_state(local):
+    """Keep what a client sent; a retry of the same state is stored once."""
+    directory = backup_dir()
+    old = sorted(n for n in os.listdir(directory)
+                 if n.startswith("client-") and n.endswith(".json"))
+    if old:
+        with open(os.path.join(directory, old[-1]), "r") as f:
+            if json.load(f) == local:
+                return
+    write_json(os.path.join(directory, f"client-{timestamp()}.json"), local)
+
+
+def sync_data(base, local):
+    """Merge a client state into the stored one and return the result."""
+    if not local.get("rifornimenti") and local.get("benzina"):
+        local = {**local, "rifornimenti": normalize(local)["rifornimenti"]}
+    with data_lock:
+        history = revisions()
+        if base is not None and base.get("revisione") not in history:
+            base = None  # not an ancestor of this file: delete nothing
+        if base is None:  # first sync or import: keep exactly what the client sent
+            keep_client_state(local)
+        current = load_data()
+        merged, conflicts = merge_states(base, local, current)
+        if merged != current or not history:
+            save_data(merged)
+        return {**merged, "revisione": revisions()[-1]}, conflicts
 
 
 def today_iso():
@@ -66,7 +156,8 @@ def next_id(data, key):
     for item in items:
         if isinstance(item, dict):
             max_id = max(max_id, item.get("id", 0))
-    return max_id + 1
+    # time based, so the id of a deleted entry is never handed out again
+    return max(max_id + 1, int(datetime.now().timestamp() * 1000))
 
 
 def normalize(s):
@@ -267,6 +358,23 @@ class Handler(SimpleHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         super().end_headers()
 
+    def _same_origin(self):
+        """True for requests made by this server's own pages."""
+        site = self.headers.get("Sec-Fetch-Site")
+        if site:
+            return site == "same-origin"
+        origin = self.headers.get("Origin")
+        return bool(origin) and urlsplit(origin).netloc == self.headers.get("Host")
+
+    def _from_old_app(self):
+        """The previous web app replaces the phone's data with any reply to
+        GET /api/data. It is still cached on phones at the first launch after an
+        update, so browser pages get an error instead. Shortcuts send neither
+        of these headers."""
+        in_page = (self.headers.get("Sec-Fetch-Site") == "same-origin"
+                   or self.headers.get("Referer"))
+        return bool(in_page) and not self._check_auth()
+
     def _json_response(self, obj, code=200):
         payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
@@ -293,8 +401,10 @@ class Handler(SimpleHTTPRequestHandler):
         path = self.path.split("?")[0]
 
         if path == "/api/data":
-            data = load_data()
-            self._json_response(data)
+            if self._from_old_app():
+                self._json_response({"error": "Aggiorna l'app"}, 409)
+                return
+            self._json_response(load_data())
 
         elif path == "/api/persone":
             data = load_data()
@@ -308,11 +418,21 @@ class Handler(SimpleHTTPRequestHandler):
         path = self.path.split("?")[0]
 
         # Auth check for write endpoints
-        if not self._check_auth():
+        if not (self._check_auth() or (path == "/api/sync" and self._same_origin())):
             self._json_response({"error": "Unauthorized — provide X-API-Key header"}, 401)
             return
 
-        if path == "/api/data":
+        if path == "/api/sync":
+            body = self._read_body()
+            local = body.get("local") if isinstance(body, dict) else None
+            if not isinstance(local, dict) or not isinstance(local.get("tragitti"), list):
+                self._json_response({"error": "Invalid state"}, 400)
+                return
+            base = body.get("base")
+            merged, conflicts = sync_data(base if isinstance(base, dict) else None, local)
+            self._json_response({"ok": True, "data": merged, "conflicts": conflicts})
+
+        elif path == "/api/data":
             # Full state save (backward compat)
             body = self._read_body()
             if body is None:
@@ -324,7 +444,7 @@ class Handler(SimpleHTTPRequestHandler):
                     self._json_response({"error": err}, 400)
                     return
             data = normalize(body)
-            save_data(data)
+            save_data(data, replaced=True)
             self._json_response({"ok": True})
 
         elif path == "/api/tragitti":
@@ -336,10 +456,11 @@ class Handler(SimpleHTTPRequestHandler):
             if err:
                 self._json_response({"error": err}, 400)
                 return
-            data = load_data()
-            cleaned["id"] = next_id(data, "tragitti")
-            data["tragitti"].append(cleaned)
-            save_data(data)
+            with data_lock:
+                data = load_data()
+                cleaned["id"] = next_id(data, "tragitti")
+                data["tragitti"].append(cleaned)
+                save_data(data)
             self._json_response({"ok": True, "id": cleaned["id"], "item": cleaned}, 201)
 
         elif path == "/api/rifornimenti":
@@ -351,10 +472,11 @@ class Handler(SimpleHTTPRequestHandler):
             if err:
                 self._json_response({"error": err}, 400)
                 return
-            data = load_data()
-            cleaned["id"] = next_id(data, "rifornimenti")
-            data["rifornimenti"].append(cleaned)
-            save_data(data)
+            with data_lock:
+                data = load_data()
+                cleaned["id"] = next_id(data, "rifornimenti")
+                data["rifornimenti"].append(cleaned)
+                save_data(data)
             self._json_response({"ok": True, "id": cleaned["id"], "item": cleaned}, 201)
 
         else:
@@ -382,4 +504,5 @@ if __name__ == "__main__":
     print(f"    POST /api/tragitti      {{data, km, consumo, partecipanti, costiAgg}}")
     print(f"    POST /api/rifornimenti  {{data, importo, costo}}")
     print(f"    POST /api/data         (full state, backward compat)")
+    print(f"    POST /api/sync         (web app)")
     server.serve_forever()

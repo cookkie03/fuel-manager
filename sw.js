@@ -1,4 +1,4 @@
-const CACHE_NAME = 'serbatoio-v4';
+const CACHE_NAME = 'serbatoio-v5';
 const ASSETS = [
   './',
   './index.html',

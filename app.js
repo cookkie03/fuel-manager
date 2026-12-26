@@ -4,7 +4,9 @@
 // ============================================================
 
 const STORAGE_KEY = 'serbatoio-v2';
-const API = '/api/data';
+const BACKUP_KEY = 'serbatoio-backup-pre-sync'; // phone data before the first sync
+const API = '/api/sync';
+const RETRY_MS = 30000;
 const DRIVER = 'Luca';
 const CONSUMO_DEFAULT = 6.7;
 
@@ -26,6 +28,7 @@ function normalize(s) {
     tragitti: Array.isArray(s.tragitti) ? s.tragitti : [],
     rifornimenti: Array.isArray(s.rifornimenti) ? s.rifornimenti : [],
     restituzioni: Array.isArray(s.restituzioni) ? s.restituzioni : [],
+    spese: Array.isArray(s.spese) ? s.spese : [],
   };
   // migrazione dal vecchio schema "benzina"
   if (!s.rifornimenti && Array.isArray(s.benzina)) {
@@ -36,6 +39,7 @@ function normalize(s) {
   }
   // tragitti: garantisci campi base
   out.tragitti = out.tragitti.map((t, i) => ({
+    ...t,
     id: t.id || i + 1,
     data: t.data,
     km: +storedNumber(t.km) || 0,
@@ -56,30 +60,153 @@ function normalize(s) {
   return out;
 }
 
-let state = normalize(loadLocal());
+// The stored value is the state plus `base`, the state of the last successful
+// sync, so the two can never disagree. The previous app drops `base`.
+let lastRaw = null;    // stored value this window last read or wrote
+let base = null;
+let generation = 0;    // bumped when another window's data is taken
+let unsaved = false;   // memory holds changes the storage refused
+let keepStored = false; // unreadable data with no copy: never overwrite it
+let loadWarning = '';
+let state = loadLocal();
+
+function parseStored(raw) {
+  try {
+    const data = JSON.parse(raw);
+    return data && typeof data === 'object' ? data : null;
+  } catch (e) {
+    return null;
+  }
+}
 
 function loadLocal() {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) return JSON.parse(raw);
-  } catch (e) {}
-  return emptyState();
-}
-
-async function apiGet() {
-  try { const r = await fetch(API); if (r.ok) return await r.json(); } catch (e) {}
-  return null;
-}
-
-async function save() {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    lastRaw = localStorage.getItem(STORAGE_KEY);
+  } catch (e) {
+    keepStored = true;
+    loadWarning = 'Memoria del telefono non leggibile';
+  }
+  if (!lastRaw) return emptyState();
+  const data = parseStored(lastRaw);
+  // copy the phone's data untouched before anything can rewrite it
   try {
-    await fetch(API, {
+    if (!data) localStorage.setItem('serbatoio-backup-corrupt', lastRaw);
+    else if (!localStorage.getItem(BACKUP_KEY)) localStorage.setItem(BACKUP_KEY, lastRaw);
+  } catch (e) {
+    keepStored = !data;
+    loadWarning = 'Memoria del telefono piena: esporta i dati';
+  }
+  if (!data) return emptyState();
+  base = data.base || null;
+  return normalize(data);
+}
+
+function writeLocal() {
+  if (keepStored) return false;
+  try {
+    const raw = JSON.stringify({ ...state, base });
+    localStorage.setItem(STORAGE_KEY, raw);
+    lastRaw = raw;
+    unsaved = false;
+  } catch (e) {
+    unsaved = true;
+  }
+  return !unsaved;
+}
+
+// Take over what another window of the app has stored, so it is not overwritten.
+function adopt() {
+  let raw = null;
+  try { raw = localStorage.getItem(STORAGE_KEY); } catch (e) {}
+  if (!raw || raw === lastRaw || unsaved) return;
+  const data = parseStored(raw);
+  if (!data) return;
+  lastRaw = raw;
+  base = data.base || null;
+  state = normalize(data);
+  generation++;
+  refresh();
+}
+
+function save() {
+  if (!writeLocal()) toast('Memoria del telefono piena: esporta i dati');
+  sync();
+}
+
+// ============================================================
+// SYNC  —  the server merges; the phone never takes its data blindly
+// ============================================================
+async function postSync(base, local) {
+  try {
+    const r = await fetch(API, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(state),
+      body: JSON.stringify({ base, local }),
+      signal: AbortSignal.timeout ? AbortSignal.timeout(15000) : undefined,
     });
-  } catch (e) { toast('Salvato solo in locale'); }
+    const reply = r.ok ? await r.json() : null;
+    return reply && reply.ok ? reply : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+let running = null;
+let retryT;
+
+function showStatus(ok) {
+  const el = document.getElementById('sync-status');
+  el.textContent = unsaved || keepStored
+    ? 'Non salvato: non chiudere l’app, esporta i dati. Tocca per riprovare.'
+    : 'Non salvato sul server: i dati restano su questo telefono. Tocca per riprovare.';
+  el.hidden = ok;
+}
+
+// Resolves to true once the phone and the server hold the same data.
+function sync() {
+  running = running || runSync().catch(() => false).then(ok => {
+    running = null;
+    clearTimeout(retryT);
+    if (!ok) retryT = setTimeout(sync, RETRY_MS);
+    showStatus(ok);
+    return ok;
+  });
+  return running;
+}
+
+async function runSync() {
+  for (;;) {
+    const sent = JSON.stringify(state);
+    const from = generation;
+    const reply = await postSync(base, JSON.parse(sent));
+    if (!reply) return false;
+    adopt();
+    if (generation !== from) continue; // another window wrote: start from its data
+    if (JSON.stringify(state) !== sent) {
+      // edited while waiting: merge again, starting from what the server received
+      base = { ...JSON.parse(sent), revisione: reply.data.revisione };
+      writeLocal();
+      continue;
+    }
+    state = normalize(reply.data);
+    base = reply.data;
+    writeLocal();
+    if (JSON.stringify(state) !== sent) refresh();
+    if (reply.conflicts) toast('Voci diverse tra telefono e server: tenute entrambe');
+    return true;
+  }
+}
+
+// redraw after a sync without losing what is being typed
+function refresh() {
+  const checked = [...document.querySelectorAll('#t-persone input:checked')].map(i => i.value);
+  const consumo = document.getElementById('t-consumo');
+  const untouched = document.activeElement !== consumo && !document.getElementById('t-km').value;
+  renderChips();
+  document.querySelectorAll('#t-persone input').forEach(i => { i.checked = checked.includes(i.value); });
+  if (untouched) consumo.value = lastConsumo();
+  renderAll();
+  updatePreviewT();
 }
 
 // ============================================================
@@ -746,7 +873,7 @@ document.getElementById('form-tragitto').addEventListener('submit', async e => {
   const costiAgg = readDecimal(f.costiAgg, 'Costi extra', { optional: true });
   if (costiAgg === null) return;
   state.tragitti.push({ id: Date.now(), data: f.data.value, km, consumo, partecipanti, costiAgg });
-  await save();
+  save();
   renderAll();
   f.reset();
   f.data.value = todayISO();
@@ -764,7 +891,7 @@ document.getElementById('form-rifornimento').addEventListener('submit', async e 
   const costo = readDecimal(f.costo, 'Costo al litro', { decimals: 3, max: 10 });  // same limit as the API
   if (costo === null) return;
   state.rifornimenti.push({ id: Date.now(), data: f.data.value, importo, costo });
-  await save();
+  save();
   renderAll();
   f.reset();
   f.data.value = todayISO();
@@ -780,7 +907,7 @@ document.getElementById('form-restituzione').addEventListener('submit', async e 
   const v = readDecimal(f.importo, 'Importo');
   if (v === null) return;
   state.restituzioni.push({ id: Date.now(), data: f.data.value, dettaglio: { [p]: v } });
-  await save();
+  save();
   renderAll();
   f.importo.value = '';
   toast(`Restituzione di ${p} registrata`);
@@ -791,7 +918,7 @@ document.getElementById('form-persona').addEventListener('submit', async e => {
   const nome = e.target.nome.value.trim();
   if (nome && !state.persone.includes(nome)) {
     state.persone.push(nome);
-    await save();
+    save();
     renderAll();
     renderChips();
     e.target.reset();
@@ -822,7 +949,7 @@ document.addEventListener('click', async e => {
   } else if (b.dataset.moveDown) {
     movePersona(b.dataset.moveDown, 1);
   }
-  await save();
+  save();
   renderAll();
   renderChips();
 });
@@ -839,11 +966,24 @@ document.getElementById('btn-export-json').addEventListener('click', () => {
 document.getElementById('btn-reset').addEventListener('click', async () => {
   if (confirm('Eliminare TUTTI i dati? Irreversibile.')) {
     state = emptyState();
-    await save();
+    save();
     renderAll();
     renderChips();
     toast('Dati azzerati');
   }
+});
+
+// Merges an exported file into the data: nothing is replaced or removed.
+document.getElementById('btn-import-json').addEventListener('click', () => document.getElementById('import-file').click());
+document.getElementById('import-file').addEventListener('change', async e => {
+  const file = e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  let data = null;
+  try { data = JSON.parse(await file.text()); } catch (err) {}
+  if (!data || !Array.isArray(data.tragitti)) { toast('File non valido'); return; }
+  const ok = await sync() && await postSync(null, normalize(data)) && await sync();
+  toast(ok ? 'File unito ai dati' : 'Import non riuscito: server non raggiungibile');
 });
 
 // ---------- Tabs ----------
@@ -889,19 +1029,22 @@ document.getElementById('form-rifornimento').addEventListener('input', updatePre
 // ============================================================
 // INIT
 // ============================================================
-async function init() {
-  const remote = await apiGet();
-  if (remote && (remote.tragitti?.length || remote.rifornimenti?.length || remote.benzina?.length)) {
-    state = normalize(remote);
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-  }
+function init() {
   ['t-data', 'r-data', 'q-data'].forEach(id => { const el = document.getElementById(id); if (el) el.value = todayISO(); });
   document.getElementById('t-consumo').value = lastConsumo();
   renderChips();
   renderAll();
   updatePreviewT();
+  if (loadWarning) toast(loadWarning);
+  sync();
 }
 init();
+
+window.addEventListener('online', sync);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { adopt(); sync(); } });
+window.addEventListener('storage', adopt);
+window.addEventListener('pageshow', adopt);
+document.getElementById('sync-status').addEventListener('click', sync);
 
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('sw.js').catch(() => {});
