@@ -24,3 +24,7 @@ fuel-manager-ca.mobileconfig
 
 # Config locale Claude Code
 .claude/
+
+# Dati locali
+data/
+__pycache__/
