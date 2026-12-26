@@ -42,6 +42,8 @@
   </nav>
 
   <main>
+    <button id="sync-status" type="button" class="btn-danger" hidden>Non salvato sul server: i dati restano su questo telefono. Tocca per riprovare.</button>
+
     <!-- ============ DASHBOARD ============ -->
     <section id="dashboard" class="tab-content active">
       <header class="page-head">
@@ -254,6 +256,8 @@
         <div class="panel-head"><h2>Dati</h2></div>
         <div class="form-foot wrap">
           <button id="btn-export-json" type="button" class="btn-ghost">Esporta JSON</button>
+          <button id="btn-import-json" type="button" class="btn-ghost">Importa JSON</button>
+          <input id="import-file" type="file" accept=".json,application/json" hidden>
           <button id="btn-reset" type="button" class="btn-danger">Reset</button>
         </div>
       </div>
