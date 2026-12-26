@@ -12,6 +12,7 @@ Authentication: X-API-Key header (or ?api_key= query param for convenience).
 """
 
 import json
+import math
 import os
 import re
 import threading
@@ -43,7 +44,7 @@ def load_data():
     if os.path.exists(DATA_FILE):
         with open(DATA_FILE, "r") as f:
             return normalize(json.load(f))
-    return DEFAULT_DATA.copy()
+    return normalize(DEFAULT_DATA)  # fresh lists, "rifornimenti" included
 
 
 def save_data(data):
@@ -95,6 +96,67 @@ def normalize(s):
 
 # ── Validation ───────────────────────────────────────────────
 
+_DECIMAL = re.compile(r"[+-]?([0-9]+([.,][0-9]*)?|[.,][0-9]+)")
+_LOOKS_LIKE_THOUSANDS = re.compile(r"[+-]?[1-9][0-9]{0,2}[.,][0-9]{3}")
+
+
+def parse_number(value, three_decimals=False):
+    """Read a JSON number or a decimal string with comma or dot.
+
+    Raises ValueError for anything else. A string such as "1.000" could mean
+    one thousand, so it is rejected unless the field uses three decimals.
+    """
+    if isinstance(value, bool):
+        raise ValueError("not a number")
+    if isinstance(value, str):
+        text = value.strip()
+        if not _DECIMAL.fullmatch(text) or (
+            not three_decimals and _LOOKS_LIKE_THOUSANDS.fullmatch(text)
+        ):
+            raise ValueError("not a number")
+        value = text.replace(",", ".")
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("not a number")
+    return number
+
+
+# Numeric fields of the full state, with the ones priced to three decimals.
+STATE_NUMBERS = {
+    "tragitti": ("km", "consumo", "costiAgg"),
+    "rifornimenti": ("importo", "costo"),
+    "benzina": ("spesa", "costoCarburante"),
+}
+THREE_DECIMALS = {"costo", "costoCarburante"}
+
+
+def convert_state_numbers(body):
+    """Turn numeric strings of a full state into numbers, in place.
+
+    Returns an error message for the first value that cannot be read.
+    Empty strings and missing values are left as they are.
+    """
+    def records(key):
+        items = body.get(key)
+        return [i for i in items if isinstance(i, dict)] if isinstance(items, list) else []
+
+    targets = [(key, item, field) for key, fields in STATE_NUMBERS.items()
+               for item in records(key) for field in fields]
+    targets += [("restituzioni", item["dettaglio"], person)
+                for item in records("restituzioni")
+                if isinstance(item.get("dettaglio"), dict)
+                for person in item["dettaglio"]]
+
+    for key, holder, field in targets:
+        value = holder.get(field)
+        if isinstance(value, str) and value.strip():
+            try:
+                holder[field] = parse_number(value, field in THREE_DECIMALS)
+            except ValueError:
+                return f"{key}: invalid number"
+    return None
+
+
 def validate_tragitto(body):
     """Validate tragitto payload, return (cleaned_dict, error_msg)."""
     if not isinstance(body, dict):
@@ -104,8 +166,8 @@ def validate_tragitto(body):
     if km is None:
         return None, "Missing required field: km"
     try:
-        km = float(km)
-    except (ValueError, TypeError):
+        km = parse_number(km)
+    except (ValueError, TypeError, OverflowError):
         return None, "km must be a number"
     if km <= 0:
         return None, "km must be > 0"
@@ -114,8 +176,8 @@ def validate_tragitto(body):
 
     consumo = body.get("consumo", 6.7)
     try:
-        consumo = float(consumo)
-    except (ValueError, TypeError):
+        consumo = parse_number(consumo)
+    except (ValueError, TypeError, OverflowError):
         return None, "consumo must be a number"
     if consumo <= 0 or consumo > 50:
         return None, "consumo must be between 0 and 50"
@@ -133,8 +195,8 @@ def validate_tragitto(body):
 
     costi_agg = body.get("costiAgg", 0)
     try:
-        costi_agg = float(costi_agg)
-    except (ValueError, TypeError):
+        costi_agg = parse_number(costi_agg)
+    except (ValueError, TypeError, OverflowError):
         return None, "costiAgg must be a number"
     if costi_agg < 0 or costi_agg > 10000:
         return None, "costiAgg must be between 0 and 10000"
@@ -157,8 +219,8 @@ def validate_rifornimento(body):
     if importo is None:
         return None, "Missing required field: importo"
     try:
-        importo = float(importo)
-    except (ValueError, TypeError):
+        importo = parse_number(importo)
+    except (ValueError, TypeError, OverflowError):
         return None, "importo must be a number"
     if importo <= 0 or importo > 10000:
         return None, "importo must be between 0 and 10000"
@@ -167,8 +229,8 @@ def validate_rifornimento(body):
     if costo is None:
         return None, "Missing required field: costo"
     try:
-        costo = float(costo)
-    except (ValueError, TypeError):
+        costo = parse_number(costo, three_decimals=True)
+    except (ValueError, TypeError, OverflowError):
         return None, "costo must be a number"
     if costo <= 0 or costo > 10:
         return None, "costo must be between 0 and 10"
@@ -254,6 +316,11 @@ class Handler(SimpleHTTPRequestHandler):
             if body is None:
                 self._json_response({"error": "Invalid JSON"}, 400)
                 return
+            if isinstance(body, dict):
+                err = convert_state_numbers(body)
+                if err:
+                    self._json_response({"error": err}, 400)
+                    return
             data = normalize(body)
             save_data(data)
             self._json_response({"ok": True})
