@@ -8,6 +8,12 @@ const API = '/api/data';
 const DRIVER = 'Luca';
 const CONSUMO_DEFAULT = 6.7;
 
+// Stored values may be text with a comma: convert them, keep what can't be read.
+const storedNumber = v => {
+  const n = parseDecimal(v, Infinity);
+  return Number.isNaN(n) ? v : n;
+};
+
 // ---------- State ----------
 function emptyState() {
   return { persone: [DRIVER], tragitti: [], rifornimenti: [], restituzioni: [] };
@@ -32,13 +38,20 @@ function normalize(s) {
   out.tragitti = out.tragitti.map((t, i) => ({
     id: t.id || i + 1,
     data: t.data,
-    km: +t.km || 0,
-    consumo: +t.consumo || 0,
+    km: +storedNumber(t.km) || 0,
+    consumo: +storedNumber(t.consumo) || 0,
     partecipanti: Array.isArray(t.partecipanti) && t.partecipanti.length
       ? t.partecipanti
       : (Array.isArray(t.personeNomi) ? t.personeNomi : [DRIVER]),
-    costiAgg: +t.costiAgg || 0,
+    costiAgg: +storedNumber(t.costiAgg) || 0,
   }));
+  out.rifornimenti = out.rifornimenti.map(r => ({
+    ...r, importo: storedNumber(r.importo), costo: storedNumber(r.costo),
+  }));
+  out.restituzioni = out.restituzioni.map(q => q.dettaglio ? {
+    ...q,
+    dettaglio: Object.fromEntries(Object.entries(q.dettaglio).map(([p, v]) => [p, storedNumber(v)])),
+  } : q);
   if (!out.persone.includes(DRIVER)) out.persone.unshift(DRIVER);
   return out;
 }
@@ -710,19 +723,29 @@ function renderGrafici(c) {
 // ============================================================
 // FORMS
 // ============================================================
+// Reads a decimal field; on invalid input warns, focuses it and returns null.
+function readDecimal(input, label, { decimals = 2, optional = false } = {}) {
+  if (optional && !input.value.trim()) return 0;
+  const n = parseDecimal(input.value, decimals);
+  if (n > 0 || (optional && n === 0)) return n;
+  toast(`${label}: numero non valido`);
+  input.closest('details')?.setAttribute('open', '');
+  input.focus();
+  return null;
+}
+
 document.getElementById('form-tragitto').addEventListener('submit', async e => {
   e.preventDefault();
   const f = e.target;
   const partecipanti = [...f.querySelectorAll('#t-persone input:checked')].map(i => i.value);
   if (!partecipanti.length) { toast('Seleziona almeno una persona'); return; }
-  state.tragitti.push({
-    id: Date.now(),
-    data: f.data.value,
-    km: parseFloat(f.km.value) || 0,
-    consumo: parseFloat(f.consumo.value) || 0,
-    partecipanti,
-    costiAgg: parseFloat(f.costiAgg.value) || 0,
-  });
+  const km = readDecimal(f.km, 'Km');
+  if (km === null) return;
+  const consumo = readDecimal(f.consumo, 'Consumo');
+  if (consumo === null) return;
+  const costiAgg = readDecimal(f.costiAgg, 'Costi extra', { optional: true });
+  if (costiAgg === null) return;
+  state.tragitti.push({ id: Date.now(), data: f.data.value, km, consumo, partecipanti, costiAgg });
   await save();
   renderAll();
   f.reset();
@@ -736,12 +759,11 @@ document.getElementById('form-tragitto').addEventListener('submit', async e => {
 document.getElementById('form-rifornimento').addEventListener('submit', async e => {
   e.preventDefault();
   const f = e.target;
-  state.rifornimenti.push({
-    id: Date.now(),
-    data: f.data.value,
-    importo: parseFloat(f.importo.value) || 0,
-    costo: parseFloat(f.costo.value) || 0,
-  });
+  const importo = readDecimal(f.importo, 'Importo');
+  if (importo === null) return;
+  const costo = readDecimal(f.costo, 'Costo al litro', { decimals: 3 });
+  if (costo === null) return;
+  state.rifornimenti.push({ id: Date.now(), data: f.data.value, importo, costo });
   await save();
   renderAll();
   f.reset();
@@ -754,8 +776,9 @@ document.getElementById('form-restituzione').addEventListener('submit', async e 
   e.preventDefault();
   const f = e.target;
   const p = f.persona.value;
-  const v = parseFloat(f.importo.value) || 0;
-  if (!p || v <= 0) return;
+  if (!p) return;
+  const v = readDecimal(f.importo, 'Importo');
+  if (v === null) return;
   state.restituzioni.push({ id: Date.now(), data: f.data.value, dettaglio: { [p]: v } });
   await save();
   renderAll();
@@ -841,21 +864,21 @@ function lastConsumo() {
 }
 function updatePreviewT() {
   const f = document.getElementById('form-tragitto');
-  const km = parseFloat(f.km.value) || 0;
-  const cons = parseFloat(f.consumo.value) || 0;
+  const km = parseDecimal(f.km.value) || 0;
+  const cons = parseDecimal(f.consumo.value) || 0;
   const n = f.querySelectorAll('#t-persone input:checked').length || 1;
   const el = document.getElementById('t-preview');
   if (km <= 0 || cons <= 0) { el.textContent = ''; return; }
   const litri = (km / 100) * cons;
   const costo = litri * prezzoCorrente();
-  const agg = parseFloat(f.costiAgg.value) || 0;
+  const agg = parseDecimal(f.costiAgg.value) || 0;
   const tot = costo + agg;
   el.innerHTML = `≈ ${lit(litri)} · ${euro(tot)} · <strong>${euro(tot / n)}</strong>/testa`;
 }
 function updatePreviewR() {
   const f = document.getElementById('form-rifornimento');
-  const imp = parseFloat(f.importo.value) || 0;
-  const costo = parseFloat(f.costo.value) || 0;
+  const imp = parseDecimal(f.importo.value) || 0;
+  const costo = parseDecimal(f.costo.value, 3) || 0;
   const el = document.getElementById('r-preview');
   el.textContent = (imp > 0 && costo > 0) ? `= ${lit(imp / costo)}` : '';
 }

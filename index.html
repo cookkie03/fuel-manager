@@ -148,11 +148,11 @@
           </div>
           <div class="field">
             <label for="t-km">Tragitto (km)</label>
-            <input id="t-km" type="number" name="km" inputmode="decimal" step="0.1" placeholder="32" required>
+            <input id="t-km" type="text" name="km" inputmode="decimal" placeholder="32" required>
           </div>
           <div class="field">
             <label for="t-consumo">Consumo (l/100km)</label>
-            <input id="t-consumo" type="number" name="consumo" inputmode="decimal" step="0.1" placeholder="6.7" required>
+            <input id="t-consumo" type="text" name="consumo" inputmode="decimal" placeholder="6.7" required>
           </div>
         </div>
 
@@ -164,7 +164,7 @@
         <details class="extra">
           <summary>Costi extra (pedaggi)</summary>
           <div class="field">
-            <input type="number" name="costiAgg" inputmode="decimal" step="0.01" placeholder="0,00 €" value="">
+            <input type="text" name="costiAgg" inputmode="decimal" placeholder="0,00 €" value="">
           </div>
         </details>
 
@@ -192,11 +192,11 @@
           </div>
           <div class="field">
             <label for="r-importo">Importo (€)</label>
-            <input id="r-importo" type="number" name="importo" inputmode="decimal" step="0.01" placeholder="50,00" required>
+            <input id="r-importo" type="text" name="importo" inputmode="decimal" placeholder="50,00" required>
           </div>
           <div class="field">
             <label for="r-costo">Costo (€/l)</label>
-            <input id="r-costo" type="number" name="costo" inputmode="decimal" step="0.001" placeholder="1.789" required>
+            <input id="r-costo" type="text" name="costo" inputmode="decimal" placeholder="1.789" required>
           </div>
         </div>
         <div class="form-foot">
@@ -231,7 +231,7 @@
             </div>
             <div class="field">
               <label for="q-importo">Importo (€)</label>
-              <input id="q-importo" type="number" name="importo" inputmode="decimal" step="0.01" placeholder="0,00" required>
+              <input id="q-importo" type="text" name="importo" inputmode="decimal" placeholder="0,00" required>
             </div>
           </div>
           <div class="form-foot">
@@ -262,6 +262,7 @@
 
   <div id="toast" class="toast" aria-live="polite"></div>
 
+  <script src="decimal.js"></script>
   <script src="app.js"></script>
 </body>
 </html>

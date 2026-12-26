@@ -1,8 +1,9 @@
-const CACHE_NAME = 'serbatoio-v3';
+const CACHE_NAME = 'serbatoio-v4';
 const ASSETS = [
   './',
   './index.html',
   './style.css',
+  './decimal.js',
   './app.js',
   './manifest.json'
 ];

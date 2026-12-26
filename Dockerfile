@@ -7,6 +7,7 @@ COPY server.py .
 COPY index.html .
 COPY style.css .
 COPY app.js .
+COPY decimal.js .
 COPY manifest.json .
 COPY sw.js .
 COPY icon.svg .
