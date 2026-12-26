@@ -14,7 +14,9 @@ Authentication: X-API-Key header (or ?api_key= query param for convenience).
 in the public code. Anyone who can reach the server can therefore write: keep it
 on a private network.
 
-Every write first copies dati.json into DATA_DIR/backups/.
+Every write first copies dati.json into DATA_DIR/backups/ and adds a random id
+to its "revisioni" list. The app's last synced state is trusted only if its id is
+in that list: with a missing, older or replaced dati.json nothing is deleted.
 """
 
 import json
@@ -23,6 +25,7 @@ import os
 import re
 import shutil
 import threading
+import uuid
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from datetime import date, datetime
 from urllib.parse import urlsplit
@@ -47,6 +50,7 @@ DEFAULT_DATA = {
 
 data_lock = threading.RLock()
 MAX_BACKUPS = 200
+MAX_REVISIONS = 1000
 
 
 # ── Data helpers ──────────────────────────────────────────────
@@ -90,10 +94,36 @@ def backup_data():
         os.remove(os.path.join(directory, name))
 
 
-def save_data(data):
+def revisions():
+    """Ids of the writes that led to the current dati.json, oldest first."""
+    try:
+        with open(DATA_FILE, "r") as f:
+            history = json.load(f).get("revisioni")
+    except (OSError, ValueError, AttributeError):
+        return []
+    return history if isinstance(history, list) else []
+
+
+def save_data(data, replaced=False):
+    """Store the state. replaced=True starts a new history, so the app cannot
+    take what is missing from the new data as deleted."""
     with data_lock:
+        history = [] if replaced else revisions()
         backup_data()
-        write_json(DATA_FILE, data)
+        history = [*history, uuid.uuid4().hex][-MAX_REVISIONS:]
+        write_json(DATA_FILE, {**data, "revisioni": history})
+
+
+def keep_client_state(local):
+    """Keep what a client sent; a retry of the same state is stored once."""
+    directory = backup_dir()
+    old = sorted(n for n in os.listdir(directory)
+                 if n.startswith("client-") and n.endswith(".json"))
+    if old:
+        with open(os.path.join(directory, old[-1]), "r") as f:
+            if json.load(f) == local:
+                return
+    write_json(os.path.join(directory, f"client-{timestamp()}.json"), local)
 
 
 def sync_data(base, local):
@@ -101,13 +131,16 @@ def sync_data(base, local):
     if not local.get("rifornimenti") and local.get("benzina"):
         local = {**local, "rifornimenti": normalize(local)["rifornimenti"]}
     with data_lock:
+        history = revisions()
+        if base is not None and base.get("revisione") not in history:
+            base = None  # not an ancestor of this file: delete nothing
         if base is None:  # first sync or import: keep exactly what the client sent
-            write_json(os.path.join(backup_dir(), f"client-{timestamp()}.json"), local)
+            keep_client_state(local)
         current = load_data()
         merged, conflicts = merge_states(base, local, current)
-        if merged != current or not os.path.exists(DATA_FILE):
+        if merged != current or not history:
             save_data(merged)
-    return merged, conflicts
+        return {**merged, "revisione": revisions()[-1]}, conflicts
 
 
 def today_iso():
@@ -411,7 +444,7 @@ class Handler(SimpleHTTPRequestHandler):
                     self._json_response({"error": err}, 400)
                     return
             data = normalize(body)
-            save_data(data)
+            save_data(data, replaced=True)
             self._json_response({"ok": True})
 
         elif path == "/api/tragitti":

@@ -75,6 +75,15 @@ class MergeTest(unittest.TestCase):
         merged, _ = self.merge(state(trip(1, 10)), state(), state(trip(1, 12)))
         self.assertEqual(kms(merged), [12])
 
+    def test_extra_fields_edited_on_the_server_survive(self):
+        base = state(trip(1, 10, pesi={"Luca": 1, "Ada": 1}))
+        edited = state(trip(1, 10, pesi={"Luca": 1, "Ada": 3}))
+        for local in (copy.deepcopy(base), state(trip(1, 11, pesi={"Luca": 1, "Ada": 1}))):
+            merged, _ = self.merge(base, local, edited)
+            self.assertEqual(merged["tragitti"][0]["pesi"], {"Luca": 1, "Ada": 3})
+        merged, _ = self.merge(base, edited, copy.deepcopy(base))
+        self.assertEqual(merged["tragitti"][0]["pesi"], {"Luca": 1, "Ada": 3})
+
     def test_people_and_uncatalogued_collections(self):
         base = state(spese=[{"id": 1, "x": 1}])
         local = state()
@@ -85,6 +94,8 @@ class MergeTest(unittest.TestCase):
 
 
 class SyncEndpointTest(unittest.TestCase):
+    same = {"Sec-Fetch-Site": "same-origin"}
+
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
@@ -155,6 +166,61 @@ class SyncEndpointTest(unittest.TestCase):
         phone["tragitti"] = []  # deletes the old trip, never saw the new one
         _, reply = self.request("/api/sync", {"base": base, "local": phone}, same)
         self.assertEqual(kms(reply["data"]), [7.5])
+
+    def synced(self):
+        """A phone holding 10, 20, 30, all of them on the server."""
+        phone = state(trip(1, 10), trip(2, 20), trip(3, 30))
+        _, reply = self.request("/api/sync", {"base": None, "local": phone}, self.same)
+        return reply["data"]
+
+    def resync(self, base):
+        _, reply = self.request("/api/sync", {"base": base, "local": base}, self.same)
+        return kms(reply["data"]), kms(server.load_data())
+
+    def test_missing_data_file_deletes_nothing(self):
+        base = self.synced()
+        os.remove(server.DATA_FILE)
+        self.assertEqual(self.resync(base), ([10, 20, 30], [10, 20, 30]))
+
+    def test_restored_older_file_deletes_nothing(self):
+        for restored in (self.original, None):
+            base = self.synced()
+            if restored is None:  # an older file written by this server
+                self.request("/api/sync", {"base": None, "local": state(trip(1, 10))}, self.same)
+                with open(os.path.join(self.backups, "original-dati.json"), "rb") as f:
+                    restored = f.read()
+            with open(server.DATA_FILE, "wb") as f:
+                f.write(restored)
+            self.assertEqual(self.resync(base), ([10, 20, 30], [10, 20, 30]))
+
+    def test_older_revision_of_the_same_history_is_not_trusted(self):
+        _, first = self.request("/api/sync", {"base": None, "local": state(trip(1, 10))}, self.same)
+        with open(server.DATA_FILE, "rb") as f:
+            older = f.read()
+        phone = copy.deepcopy(first["data"])
+        phone["tragitti"].append(trip(2, 20))
+        _, second = self.request("/api/sync", {"base": first["data"], "local": phone}, self.same)
+        with open(server.DATA_FILE, "wb") as f:
+            f.write(older)
+        self.assertEqual(self.resync(second["data"]), ([10, 20], [10, 20]))
+
+    def test_deletion_still_reaches_the_server_after_other_writes(self):
+        base = self.synced()
+        self.request("/api/tragitti", {"km": 5}, {"X-API-Key": server.API_KEY})
+        phone = copy.deepcopy(base)
+        phone["tragitti"] = [t for t in phone["tragitti"] if t["km"] != 20]
+        _, reply = self.request("/api/sync", {"base": base, "local": phone}, self.same)
+        self.assertEqual(kms(reply["data"]), [5, 10, 30])
+
+    def test_full_replace_with_the_key_deletes_nothing_on_the_phone(self):
+        base = self.synced()
+        self.request("/api/data", state(trip(1, 10)), {"X-API-Key": server.API_KEY})
+        self.assertEqual(self.resync(base)[0], [10, 20, 30])
+
+    def test_retries_store_the_same_client_state_once(self):
+        for _ in range(3):
+            self.request("/api/sync", {"base": None, "local": state()}, self.same)
+        self.assertEqual(len([n for n in os.listdir(self.backups) if n.startswith("client-")]), 1)
 
     def test_invalid_payload_and_corrupt_file_write_nothing(self):
         same = {"Sec-Fetch-Site": "same-origin"}

@@ -4,7 +4,6 @@
 // ============================================================
 
 const STORAGE_KEY = 'serbatoio-v2';
-const BASE_KEY = 'serbatoio-base-v1';           // state of the last successful sync
 const BACKUP_KEY = 'serbatoio-backup-pre-sync'; // phone data before the first sync
 const API = '/api/sync';
 const RETRY_MS = 30000;
@@ -61,31 +60,76 @@ function normalize(s) {
   return out;
 }
 
-let state = normalize(loadLocal());
+// The stored value is the state plus `base`, the state of the last successful
+// sync, so the two can never disagree. The previous app drops `base`.
+let lastRaw = null;    // stored value this window last read or wrote
+let base = null;
+let generation = 0;    // bumped when another window's data is taken
+let unsaved = false;   // memory holds changes the storage refused
+let keepStored = false; // unreadable data with no copy: never overwrite it
+let loadWarning = '';
+let state = loadLocal();
+
+function parseStored(raw) {
+  try {
+    const data = JSON.parse(raw);
+    return data && typeof data === 'object' ? data : null;
+  } catch (e) {
+    return null;
+  }
+}
 
 function loadLocal() {
-  let raw = null;
   try {
-    raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) {
-      // copy the phone's data untouched before anything can rewrite it
-      if (!localStorage.getItem(BACKUP_KEY)) localStorage.setItem(BACKUP_KEY, raw);
-      return JSON.parse(raw);
-    }
+    lastRaw = localStorage.getItem(STORAGE_KEY);
   } catch (e) {
-    try { if (raw) localStorage.setItem('serbatoio-backup-corrupt', raw); } catch (err) {}
+    keepStored = true;
+    loadWarning = 'Memoria del telefono non leggibile';
   }
-  // without local data, a leftover base would read as "everything was deleted"
-  try { localStorage.removeItem(BASE_KEY); } catch (e) {}
-  return emptyState();
+  if (!lastRaw) return emptyState();
+  const data = parseStored(lastRaw);
+  // copy the phone's data untouched before anything can rewrite it
+  try {
+    if (!data) localStorage.setItem('serbatoio-backup-corrupt', lastRaw);
+    else if (!localStorage.getItem(BACKUP_KEY)) localStorage.setItem(BACKUP_KEY, lastRaw);
+  } catch (e) {
+    keepStored = !data;
+    loadWarning = 'Memoria del telefono piena: esporta i dati';
+  }
+  if (!data) return emptyState();
+  base = data.base || null;
+  return normalize(data);
 }
 
 function writeLocal() {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  if (keepStored) return false;
+  try {
+    const raw = JSON.stringify({ ...state, base });
+    localStorage.setItem(STORAGE_KEY, raw);
+    lastRaw = raw;
+    unsaved = false;
+  } catch (e) {
+    unsaved = true;
+  }
+  return !unsaved;
+}
+
+// Take over what another window of the app has stored, so it is not overwritten.
+function adopt() {
+  let raw = null;
+  try { raw = localStorage.getItem(STORAGE_KEY); } catch (e) {}
+  if (!raw || raw === lastRaw || unsaved) return;
+  const data = parseStored(raw);
+  if (!data) return;
+  lastRaw = raw;
+  base = data.base || null;
+  state = normalize(data);
+  generation++;
+  refresh();
 }
 
 function save() {
-  try { writeLocal(); } catch (e) { toast('Memoria del telefono piena: esporta i dati'); }
+  if (!writeLocal()) toast('Memoria del telefono piena: esporta i dati');
   sync();
 }
 
@@ -125,16 +169,20 @@ function sync() {
 async function runSync() {
   for (;;) {
     const sent = JSON.stringify(state);
-    const reply = await postSync(JSON.parse(localStorage.getItem(BASE_KEY) || 'null'), JSON.parse(sent));
+    const from = generation;
+    const reply = await postSync(base, JSON.parse(sent));
     if (!reply) return false;
+    adopt();
+    if (generation !== from) continue; // another window wrote: start from its data
     if (JSON.stringify(state) !== sent) {
       // edited while waiting: merge again, starting from what the server received
-      localStorage.setItem(BASE_KEY, sent);
+      base = { ...JSON.parse(sent), revisione: reply.data.revisione };
+      writeLocal();
       continue;
     }
     state = normalize(reply.data);
-    writeLocal(); // before the base: a base ahead of the data would delete entries
-    localStorage.setItem(BASE_KEY, JSON.stringify(reply.data));
+    base = reply.data;
+    writeLocal();
     if (JSON.stringify(state) !== sent) refresh();
     if (reply.conflicts) toast('Voci diverse tra telefono e server: tenute entrambe');
     return true;
@@ -979,12 +1027,15 @@ function init() {
   renderChips();
   renderAll();
   updatePreviewT();
+  if (loadWarning) toast(loadWarning);
   sync();
 }
 init();
 
 window.addEventListener('online', sync);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) sync(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { adopt(); sync(); } });
+window.addEventListener('storage', adopt);
+window.addEventListener('pageshow', adopt);
 document.getElementById('sync-status').addEventListener('click', sync);
 
 if ('serviceWorker' in navigator) {

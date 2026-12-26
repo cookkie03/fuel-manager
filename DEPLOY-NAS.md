@@ -38,6 +38,10 @@ sostituisce). In `data/backups/` il server conserva `original-dati.json`, una
 copia prima di ogni scrittura (`dati-*.json`) e ciò che il telefono ha inviato
 al primo invio (`client-*.json`).
 
+Se `dati.json` viene perso, sostituito o riportato a una versione precedente, il
+telefono non cancella nulla: le due copie vengono unite, quindi le voci
+cancellate dopo quella versione possono ricomparire.
+
 ## 2. Dove è esposta
 
 Il compose pubblica la porta **solo su loopback**:

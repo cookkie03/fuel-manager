@@ -10,6 +10,12 @@ import time
 
 COLLECTIONS = ("tragitti", "rifornimenti", "restituzioni", "spese")
 DRIVER = "Luca"
+# Fields compared by _core; any other field is merged on its own.
+CORE_FIELDS = {
+    "tragitti": {"data", "km", "consumo", "partecipanti", "personeNomi", "costiAgg"},
+    "rifornimenti": {"data", "importo", "costo"},
+    "restituzioni": {"data", "dettaglio"},
+}
 
 
 def _number(value):
@@ -41,6 +47,21 @@ def _key(record):
     return None if value in (None, "", 0) else str(value)
 
 
+def _combine(collection, old, mine, theirs):
+    """One record out of two equal ones. Extra fields (e.g. pesi) that only
+    the server changed since the last sync keep the server's value."""
+    record = {**theirs, **mine}
+    if old is None or collection not in CORE_FIELDS:
+        return record
+    for field in record.keys() - CORE_FIELDS[collection] - {"id"}:
+        if mine.get(field) == old.get(field) and theirs.get(field) != old.get(field):
+            if field in theirs:
+                record[field] = theirs[field]
+            else:
+                del record[field]
+    return record
+
+
 def _records(state, collection):
     items = state.get(collection) if isinstance(state, dict) else None
     return [i for i in items if isinstance(i, dict)] if isinstance(items, list) else None
@@ -49,7 +70,8 @@ def _records(state, collection):
 def _merge_collection(collection, base, local, remote):
     """Return (records, conflicts). Conflicting versions are both kept."""
     core = lambda r: _core(collection, r)
-    before = {_key(r): core(r) for r in base or [] if _key(r)}
+    previous = {_key(r): r for r in base or [] if _key(r)}
+    before = {key: core(r) for key, r in previous.items()}
     local_ids = {_key(r) for r in local} - {None}
     remote_ids = {_key(r) for r in remote} - {None}
     free = list(range(len(remote)))
@@ -81,12 +103,13 @@ def _merge_collection(collection, base, local, remote):
             continue
         theirs = remote[pairs[i]]
         old = before.get(_key(mine))
+        record = previous.get(_key(mine))
         if core(mine) == core(theirs):
-            merged[pairs[i]] = {**theirs, **mine}
-        elif old == core(mine):
+            merged[pairs[i]] = _combine(collection, record, mine, theirs)
+        elif old == core(mine):  # only the server changed it
             merged[pairs[i]] = dict(theirs)
-        elif old == core(theirs):
-            merged[pairs[i]] = {**theirs, **mine}
+        elif old == core(theirs):  # only the phone changed it
+            merged[pairs[i]] = _combine(collection, record, mine, theirs)
         else:
             conflicts += 1
             merged[pairs[i]] = dict(mine)
