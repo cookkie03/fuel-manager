@@ -154,13 +154,21 @@ async function postSync(base, local) {
 let running = null;
 let retryT;
 
+function showStatus(ok) {
+  const el = document.getElementById('sync-status');
+  el.textContent = unsaved || keepStored
+    ? 'Non salvato: non chiudere l’app, esporta i dati. Tocca per riprovare.'
+    : 'Non salvato sul server: i dati restano su questo telefono. Tocca per riprovare.';
+  el.hidden = ok;
+}
+
 // Resolves to true once the phone and the server hold the same data.
 function sync() {
   running = running || runSync().catch(() => false).then(ok => {
     running = null;
     clearTimeout(retryT);
     if (!ok) retryT = setTimeout(sync, RETRY_MS);
-    document.getElementById('sync-status').hidden = ok;
+    showStatus(ok);
     return ok;
   });
   return running;
