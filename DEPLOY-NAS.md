@@ -13,6 +13,31 @@ renderlo accessibile via HTTPS dentro la tailnet, tramite reverse proxy.
    docker compose up -d --build
    ```
 
+## Aggiornare senza perdere dati
+
+Alcune voci possono stare solo sul telefono. Nell'ordine:
+
+1. **Telefono, prima di tutto:** non aprire l'app con la rete attiva. Metti la
+   modalità aereo, apri l'app, controlla che le voci ci siano, vai in Saldi →
+   «Esporta JSON» e verifica di avere il file. Poi chiudi l'app.
+2. **NAS:** ferma il container (`docker compose down`) e copia la cartella dati:
+   `cp -a data data.bak-AAAAMMGG`.
+3. Sostituisci i file dell'app con quelli nuovi, **lasciando `data/`** e la tua
+   configurazione di porte, poi `docker compose up -d --build`. L'indirizzo
+   dell'app sul telefono deve restare lo stesso.
+4. **Telefono:** togli la modalità aereo, apri l'app, aspetta qualche secondo,
+   chiudila del tutto e riaprila. Alla seconda apertura invia le sue voci, che il
+   server unisce alle proprie. Se compare «Non salvato sul server», tocca
+   l'avviso per riprovare.
+5. Controlla totali e saldi. Le voci cancellate in passato solo sul telefono
+   possono ricomparire: cancellale di nuovo. Quelle con «da rivedere» hanno due
+   versioni diverse.
+
+Se manca qualcosa: Saldi → «Importa JSON» unisce il file esportato (non
+sostituisce). In `data/backups/` il server conserva `original-dati.json`, una
+copia prima di ogni scrittura (`dati-*.json`) e ciò che il telefono ha inviato
+al primo invio (`client-*.json`).
+
 ## 2. Dove è esposta
 
 Il compose pubblica la porta **solo su loopback**:
